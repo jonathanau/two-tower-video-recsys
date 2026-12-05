@@ -16,6 +16,11 @@ dependencies = [
   "hnswlib>=0.8.0",
 ]
 
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+]
+
 [project.scripts]
 two-tower = "two_tower_recsys.cli:main"
 

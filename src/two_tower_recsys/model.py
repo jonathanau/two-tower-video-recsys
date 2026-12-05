@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -18,6 +19,22 @@ class TwoTowerConfig:
     transformer_ff_multiplier: int = 4
     dropout: float = 0.1
     temperature: float = 0.07
+
+    def __post_init__(self) -> None:
+        if self.embedding_dim <= 0:
+            raise ValueError(f"embedding_dim must be positive, got {self.embedding_dim}")
+        if self.max_history_len <= 0:
+            raise ValueError(f"max_history_len must be positive, got {self.max_history_len}")
+        if self.transformer_layers <= 0:
+            raise ValueError(f"transformer_layers must be positive, got {self.transformer_layers}")
+        if self.transformer_heads <= 0 or self.embedding_dim % self.transformer_heads != 0:
+            raise ValueError(
+                f"embedding_dim ({self.embedding_dim}) must be divisible by transformer_heads ({self.transformer_heads})"
+            )
+        if not 0.0 <= self.dropout < 1.0:
+            raise ValueError(f"dropout must be in [0, 1), got {self.dropout}")
+        if self.temperature <= 0:
+            raise ValueError(f"temperature must be positive, got {self.temperature}")
 
 
 class TwoTowerModel(nn.Module):
@@ -82,7 +99,7 @@ class TwoTowerModel(nn.Module):
             nn.Linear(config.embedding_dim, config.embedding_dim),
         )
 
-        self.log_temperature = nn.Parameter(torch.tensor(float(torch.log(torch.tensor(config.temperature)))))
+        self.log_temperature = nn.Parameter(torch.tensor(math.log(config.temperature), dtype=torch.float32))
 
     def _item_base_embedding(self, item_ids: torch.Tensor) -> torch.Tensor:
         id_emb = self.item_id_embedding(item_ids)
@@ -99,29 +116,46 @@ class TwoTowerModel(nn.Module):
         self,
         user_ids: torch.Tensor,
         histories: torch.Tensor,
-        history_lengths: torch.Tensor,
+        history_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz, seq_len = histories.shape
+        uid = self.user_id_embedding(user_ids)
+        if seq_len == 0:
+            pooled = torch.zeros_like(uid)
+            x = torch.cat([uid, pooled], dim=-1)
+            x = self.user_mlp(x)
+            return torch.nn.functional.normalize(x, dim=-1)
 
-        pos = torch.arange(seq_len, device=histories.device).clamp_max(self.config.max_history_len - 1)
-        pos = pos.unsqueeze(0).expand(bsz, seq_len)
+        if seq_len > self.config.max_history_len:
+            raise ValueError(
+                f"Sequence length ({seq_len}) exceeds max_history_len ({self.config.max_history_len})"
+            )
 
-        hist_emb = self._item_base_embedding(histories) + self.history_pos_embedding(pos)
+        pos = torch.arange(seq_len, device=histories.device).unsqueeze(0).expand(bsz, seq_len)
 
         key_padding_mask = histories.eq(self.pad_item_index)
-        enc = self.history_encoder(hist_emb, src_key_padding_mask=key_padding_mask)
+        hist_emb = self._item_base_embedding(histories) + self.history_pos_embedding(pos)
+        hist_emb = hist_emb.masked_fill(key_padding_mask.unsqueeze(-1), 0.0)
+
+        all_padded = key_padding_mask.all(dim=1)
+        if all_padded.any():
+            # MultiheadAttention emits NaNs if an entire row of src_key_padding_mask is True.
+            safe_mask = key_padding_mask.clone()
+            safe_mask[all_padded, 0] = False
+            enc = self.history_encoder(hist_emb, src_key_padding_mask=safe_mask)
+        else:
+            enc = self.history_encoder(hist_emb, src_key_padding_mask=key_padding_mask)
 
         valid = (~key_padding_mask).float().unsqueeze(-1)
         denom = valid.sum(dim=1).clamp_min(1.0)
         pooled = (enc * valid).sum(dim=1) / denom
 
-        uid = self.user_id_embedding(user_ids)
         x = torch.cat([uid, pooled], dim=-1)
         x = self.user_mlp(x)
         return torch.nn.functional.normalize(x, dim=-1)
 
     def temperature(self) -> torch.Tensor:
-        return torch.exp(self.log_temperature).clamp_min(1e-4)
+        return torch.exp(self.log_temperature).clamp(min=1e-4, max=10.0)
 
     def in_batch_softmax_loss(
         self,

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-import os
+import shutil
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -35,6 +35,17 @@ class DataArtifacts:
     test_examples: list[tuple[int, list[int], int]]
 
 
+def _download_file(url: str, dest: Path, *, timeout: int = 60) -> None:
+    tmp_path = dest.with_suffix(dest.suffix + ".tmp")
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp, tmp_path.open("wb") as out:
+            shutil.copyfileobj(resp, out)
+        tmp_path.replace(dest)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def download_movielens_100k(data_dir: Path) -> Path:
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -42,18 +53,24 @@ def download_movielens_100k(data_dir: Path) -> Path:
     zip_path = data_dir / "ml-100k.zip"
     extract_dir = data_dir / "ml-100k"
 
-    if extract_dir.exists() and (extract_dir / "u.data").exists():
+    if extract_dir.exists() and (extract_dir / "u.data").exists() and (extract_dir / "u.item").exists():
         return extract_dir
 
+    url = "https://files.grouplens.org/datasets/movielens/ml-100k.zip"
     if not zip_path.exists():
-        url = "https://files.grouplens.org/datasets/movielens/ml-100k.zip"
-        urllib.request.urlretrieve(url, zip_path)
+        _download_file(url, zip_path)
 
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(data_dir)
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(data_dir)
+    except zipfile.BadZipFile:
+        zip_path.unlink(missing_ok=True)
+        _download_file(url, zip_path)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(data_dir)
 
-    if not (extract_dir / "u.data").exists():
-        raise FileNotFoundError(f"Expected MovieLens file not found: {extract_dir / 'u.data'}")
+    if not (extract_dir / "u.data").exists() or not (extract_dir / "u.item").exists():
+        raise FileNotFoundError(f"Expected MovieLens files not found under: {extract_dir}")
 
     return extract_dir
 
@@ -142,21 +159,20 @@ def _try_load_movielens_csv(data_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame,
 
     movies = pd.read_csv(movies_csv).rename(columns={"movieId": "item_id", "title": "title"})
 
-    genre_set: set[str] = set()
-    for g in movies.get("genres", "").fillna("").astype(str):
-        for part in g.split("|"):
-            if part and part != "(no genres listed)":
-                genre_set.add(part)
+    raw_genres = (
+        movies["genres"]
+        if "genres" in movies.columns
+        else pd.Series([""] * len(movies), index=movies.index)
+    )
+    genres_series = raw_genres.fillna("").astype(str)
 
-    genre_names = sorted(genre_set)
-
-    item_genres: list[list[int]] = []
-    for g in movies.get("genres", "").fillna("").astype(str):
-        ids: list[int] = []
-        for part in g.split("|"):
-            if part and part != "(no genres listed)":
-                ids.append(genre_names.index(part))
-        item_genres.append(ids)
+    parsed_genres: list[list[str]] = [
+        [part for part in g.split("|") if part and part != "(no genres listed)"]
+        for g in genres_series
+    ]
+    genre_names = sorted({part for parts in parsed_genres for part in parts})
+    genre_to_id = {name: idx for idx, name in enumerate(genre_names)}
+    item_genres = [[genre_to_id[part] for part in parts] for parts in parsed_genres]
 
     items = movies[["item_id", "title"]].copy()
     items["genre_ids"] = item_genres
@@ -211,14 +227,24 @@ def prepare_data(
     *,
     min_rating: float = 4.0,
     max_history_len: int = 50,
-    min_user_interactions: int = 3,
+    min_user_interactions: int = 4,
 ) -> DataArtifacts:
+    if min_user_interactions < 3:
+        raise ValueError(f"min_user_interactions must be at least 3, got {min_user_interactions}")
+    if max_history_len <= 0:
+        raise ValueError(f"max_history_len must be positive, got {max_history_len}")
+
     interactions, items, genre_names = load_raw_movielens(data_dir)
 
     interactions = interactions[interactions["rating"] >= min_rating].copy()
     interactions["user_id"] = interactions["user_id"].astype(int)
     interactions["item_id"] = interactions["item_id"].astype(int)
     interactions["timestamp"] = interactions["timestamp"].astype(int)
+
+    # Filter eligible users before building mappings so no dead user/item IDs enter embeddings.
+    user_counts = interactions["user_id"].value_counts()
+    eligible_users = user_counts[user_counts >= min_user_interactions].index
+    interactions = interactions[interactions["user_id"].isin(eligible_users)].copy()
 
     mappings = build_mappings(interactions)
 
@@ -248,7 +274,7 @@ def prepare_data(
                 g = []
         item_genre_ids_by_index[idx] = [int(x) for x in (g or [])]
 
-    by_user = interactions.sort_values(["user_idx", "timestamp"]).groupby("user_idx")
+    by_user = interactions.sort_values(["user_idx", "timestamp", "item_idx"], kind="mergesort").groupby("user_idx")
 
     full_histories: dict[int, list[int]] = {}
     train_histories: dict[int, list[int]] = {}

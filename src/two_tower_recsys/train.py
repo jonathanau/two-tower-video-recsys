@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import random
 from dataclasses import asdict
 from pathlib import Path
 
@@ -22,8 +23,11 @@ from two_tower_recsys.model import TwoTowerConfig, TwoTowerModel
 
 
 def _set_seed(seed: int) -> None:
-    torch.manual_seed(seed)
+    random.seed(seed)
     np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
 @torch.no_grad()
@@ -36,9 +40,16 @@ def evaluate_recall_mrr(
     k: int = 10,
     batch_size: int = 512,
     device: str,
+    seen_histories: list[list[int]] | None = None,
 ) -> tuple[float, float]:
-    if not examples:
+    if k < 1:
+        raise ValueError(f"k must be at least 1, got {k}")
+    if not examples or num_items <= 0:
         return 0.0, 0.0
+    if seen_histories is not None and len(seen_histories) != len(examples):
+        raise ValueError(
+            f"seen_histories length ({len(seen_histories)}) must match examples length ({len(examples)})"
+        )
 
     model.eval()
 
@@ -53,10 +64,12 @@ def evaluate_recall_mrr(
         collate_fn=lambda b: collate_examples(b, pad_item_index=pad_item_index),
     )
 
-    hits: list[bool] = []
-    ranks: list[int] = []
+    hits: list[torch.Tensor] = []
+    ranks: list[torch.Tensor] = []
 
+    offset = 0
     for user_ids, histories, lengths, targets in dl:
+        bsz = user_ids.shape[0]
         user_ids = user_ids.to(device)
         histories = histories.to(device)
         lengths = lengths.to(device)
@@ -65,27 +78,26 @@ def evaluate_recall_mrr(
         user_vecs = model.encode_users(user_ids, histories, lengths)
         scores = user_vecs @ item_vecs.T
 
-        for i in range(scores.shape[0]):
-            hist = histories[i]
-            for it in hist.tolist():
-                if it == pad_item_index:
-                    continue
-                scores[i, it] = -1e9
+        for i in range(bsz):
+            items_to_mask = seen_histories[offset + i] if seen_histories is not None else histories[i].tolist()
+            valid_items = [it for it in items_to_mask if it != pad_item_index and 0 <= it < num_items]
+            if valid_items:
+                scores[i, valid_items] = -1e9
+        offset += bsz
 
         topk = torch.topk(scores, k=min(k, num_items), dim=-1).indices
+        matches = topk.eq(targets.unsqueeze(1))
+        hit_batch = matches.any(dim=1)
+        rank_batch = torch.where(
+            hit_batch,
+            matches.float().argmax(dim=1) + 1,
+            torch.zeros_like(targets),
+        )
+        hits.append(hit_batch.cpu())
+        ranks.append(rank_batch.cpu())
 
-        for i in range(topk.shape[0]):
-            t = int(targets[i].item())
-            recs = topk[i].tolist()
-            if t in recs:
-                hits.append(True)
-                ranks.append(recs.index(t) + 1)
-            else:
-                hits.append(False)
-                ranks.append(0)
-
-    hit_mask = torch.tensor(hits)
-    rank_tensor = torch.tensor(ranks)
+    hit_mask = torch.cat(hits)
+    rank_tensor = torch.cat(ranks)
     return recall_at_k(hit_mask), mrr_at_k(rank_tensor)
 
 
@@ -98,19 +110,53 @@ def train_two_tower(
     embedding_dim: int = 64,
     max_history_len: int = 50,
     min_rating: float = 4.0,
+    min_user_interactions: int = 4,
+    transformer_layers: int = 2,
+    transformer_heads: int = 4,
+    dropout: float = 0.1,
+    temperature: float = 0.07,
     lr: float = 1e-3,
     weight_decay: float = 1e-4,
     seed: int = 42,
     device: str = "cpu",
     k_eval: int = 10,
-) -> None:
+) -> dict[str, float | int]:
+    if epochs < 1:
+        raise ValueError(f"epochs must be at least 1, got {epochs}")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be at least 1, got {batch_size}")
+    if k_eval < 1:
+        raise ValueError(f"k_eval must be at least 1, got {k_eval}")
+
+    # Validate model hyperparameters upfront before data loading/download side effects.
+    TwoTowerConfig(
+        num_users=1,
+        num_items=1,
+        num_genres=0,
+        embedding_dim=embedding_dim,
+        max_history_len=max_history_len,
+        transformer_layers=transformer_layers,
+        transformer_heads=transformer_heads,
+        dropout=dropout,
+        temperature=temperature,
+    )
+
     _set_seed(seed)
 
     data: DataArtifacts = prepare_data(
         data_dir,
         min_rating=min_rating,
         max_history_len=max_history_len,
+        min_user_interactions=min_user_interactions,
     )
+
+    num_users = len(data.mappings.index_to_user_id)
+    num_items = len(data.mappings.index_to_item_id)
+    if num_users == 0 or num_items == 0 or not data.train_examples:
+        raise ValueError(
+            "No training examples available after filtering "
+            f"(users={num_users}, items={num_items}, train_examples={len(data.train_examples)})"
+        )
 
     artifacts_dir = Path(artifacts_dir)
     artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -118,11 +164,15 @@ def train_two_tower(
     write_data_artifacts(artifacts_dir, data)
 
     config = TwoTowerConfig(
-        num_users=len(data.mappings.index_to_user_id),
-        num_items=len(data.mappings.index_to_item_id),
+        num_users=num_users,
+        num_items=num_items,
         num_genres=len(data.genre_names),
         embedding_dim=embedding_dim,
         max_history_len=max_history_len,
+        transformer_layers=transformer_layers,
+        transformer_heads=transformer_heads,
+        dropout=dropout,
+        temperature=temperature,
     )
 
     model = TwoTowerModel(
@@ -138,11 +188,17 @@ def train_two_tower(
         train_ds,
         batch_size=batch_size,
         shuffle=True,
-        drop_last=True,
+        drop_last=len(train_ds) > batch_size,
         collate_fn=lambda b: collate_examples(b, pad_item_index=data.mappings.pad_item_index),
     )
 
-    best_val = -1.0
+    val_seen = [data.user_histories_by_index[u][:-2] for u, _, _ in data.val_examples]
+    test_seen = [data.user_histories_by_index[u][:-1] for u, _, _ in data.test_examples]
+
+    log_path = artifacts_dir / "train_log.jsonl"
+    log_path.write_text("")
+
+    best_val = (-1.0, -1.0)
 
     for epoch in range(1, epochs + 1):
         model.train()
@@ -177,10 +233,11 @@ def train_two_tower(
             pad_item_index=data.mappings.pad_item_index,
             k=k_eval,
             device=device,
+            seen_histories=val_seen,
         )
 
-        if val_recall > best_val:
-            best_val = val_recall
+        if (val_recall, val_mrr) > best_val:
+            best_val = (val_recall, val_mrr)
 
             torch.save(
                 {
@@ -191,10 +248,21 @@ def train_two_tower(
                 artifacts_dir / "model.pt",
             )
 
-        with (artifacts_dir / "train_log.jsonl").open("a") as f:
-            f.write(json.dumps({"epoch": epoch, "val_recall": val_recall, "val_mrr": val_mrr}) + "\n")
+        with log_path.open("a") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "epoch": epoch,
+                        "train_loss": total_loss / max(1, n_steps),
+                        "val_recall": val_recall,
+                        "val_mrr": val_mrr,
+                        "temperature": float(model.temperature().item()),
+                    }
+                )
+                + "\n"
+            )
 
-    ckpt = torch.load(artifacts_dir / "model.pt", map_location=device)
+    ckpt = torch.load(artifacts_dir / "model.pt", map_location=device, weights_only=True)
     model2 = TwoTowerModel(
         TwoTowerConfig(**ckpt["config"]),
         pad_item_index=int(ckpt["pad_item_index"]),
@@ -223,7 +291,17 @@ def train_two_tower(
         pad_item_index=data.mappings.pad_item_index,
         k=k_eval,
         device=device,
+        seen_histories=test_seen,
     )
 
+    metrics: dict[str, float | int] = {
+        "recall": test_recall,
+        "mrr": test_mrr,
+        "k": k_eval,
+        "num_users": num_users,
+        "num_items": num_items,
+    }
     with (artifacts_dir / "test_metrics.json").open("w") as f:
-        json.dump({"recall": test_recall, "mrr": test_mrr, "k": k_eval}, f)
+        json.dump(metrics, f)
+
+    return metrics

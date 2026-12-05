@@ -74,7 +74,7 @@ This is a common two-tower recipe: positives are matched pairs within the batch;
 For each validation/test example:
 
 - **Candidate set**: all items in the dataset (`exact` / brute-force scoring)
-- **Seen-item masking**: items present in the conditioning history are removed from the candidate set
+- **Seen-item masking**: items present in the user's prior history are removed from the candidate set
 - **Metrics**:
   - **Recall@K**: hit-rate of the held-out target in the top-K list
   - **MRR@K**: reciprocal rank of the target if present in top-K (0 otherwise)
@@ -94,7 +94,7 @@ Training writes an `artifacts_dir` (default: `<data_dir>/artifacts`) containing:
 - **`mappings.json`**: raw-id ↔ index mapping metadata + pad index
 - **`items.json`**: titles, genre IDs, genre vocabulary
 - **`user_histories.json`**: full user histories (by internal user index)
-- **`train_log.jsonl`**: per-epoch validation metrics
+- **`train_log.jsonl`**: per-epoch training loss, temperature, and validation metrics
 - **`test_metrics.json`**: final test metrics for the best-validation model
 
 ## Installation
@@ -139,6 +139,7 @@ Useful flags:
 
 - **`--device`**: `cpu` (default) or `cuda`
 - **`--min-rating`**: rating threshold for implicit positives
+- **`--min-user-interactions`**: minimum positive interactions per user (default `4`)
 - **`--max-history-len`**: truncation length for user histories
 - **`--embedding-dim`**: embedding dimension
 - **`--k-eval`**: K used for Recall@K / MRR@K evaluation
@@ -147,6 +148,19 @@ Useful flags:
 
 ```bash
 two-tower recommend --data-dir ./data --user-id 1 --k 10 --exclude-seen
+```
+
+You can also pass `--artifacts-dir` directly without `--data-dir`:
+
+```bash
+two-tower recommend --artifacts-dir ./data/artifacts --user-id 1 --k 10 --exclude-seen
+```
+
+### 3) Run tests
+
+```bash
+pip install -e ".[dev]"
+pytest -v
 ```
 
 ## Project structure

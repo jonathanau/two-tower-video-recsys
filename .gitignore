@@ -48,3 +48,10 @@ coverage.xml
 
 # Sphinx documentation
 docs/_build/
+
+# Virtual environments, local datasets/artifacts, test caches, OS metadata
+.venv/
+data/
+artifacts/
+.pytest_cache/
+.DS_Store
