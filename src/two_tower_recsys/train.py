@@ -15,11 +15,13 @@ from two_tower_recsys.data import (
     DataArtifacts,
     TwoTowerExamplesDataset,
     collate_examples,
+    compute_item_log_probabilities,
     prepare_data,
     write_data_artifacts,
 )
-from two_tower_recsys.metrics import mrr_at_k, recall_at_k
+from two_tower_recsys.metrics import catalog_coverage, mrr_at_k, ndcg_at_k, recall_at_k
 from two_tower_recsys.model import TwoTowerConfig, TwoTowerModel
+from two_tower_recsys.retrieval import query_hnsw_unseen
 
 
 def _set_seed(seed: int) -> None:
@@ -31,7 +33,7 @@ def _set_seed(seed: int) -> None:
 
 
 @torch.no_grad()
-def evaluate_recall_mrr(
+def evaluate_retrieval(
     model: TwoTowerModel,
     examples: list[tuple[int, list[int], int]],
     *,
@@ -41,11 +43,17 @@ def evaluate_recall_mrr(
     batch_size: int = 512,
     device: str,
     seen_histories: list[list[int]] | None = None,
-) -> tuple[float, float]:
+) -> dict[str, object]:
     if k < 1:
         raise ValueError(f"k must be at least 1, got {k}")
     if not examples or num_items <= 0:
-        return 0.0, 0.0
+        return {
+            "recall": 0.0,
+            "mrr": 0.0,
+            "ndcg": 0.0,
+            "coverage": 0.0,
+            "topk_indices": torch.empty((0, 0), dtype=torch.long),
+        }
     if seen_histories is not None and len(seen_histories) != len(examples):
         raise ValueError(
             f"seen_histories length ({len(seen_histories)}) must match examples length ({len(examples)})"
@@ -66,6 +74,8 @@ def evaluate_recall_mrr(
 
     hits: list[torch.Tensor] = []
     ranks: list[torch.Tensor] = []
+    topk_batches: list[torch.Tensor] = []
+    recommended_items: list[torch.Tensor] = []
 
     offset = 0
     for user_ids, histories, lengths, targets in dl:
@@ -85,7 +95,9 @@ def evaluate_recall_mrr(
                 scores[i, valid_items] = -1e9
         offset += bsz
 
-        topk = torch.topk(scores, k=min(k, num_items), dim=-1).indices
+        topk_res = torch.topk(scores, k=min(k, num_items), dim=-1)
+        topk = topk_res.indices
+        valid_rec_mask = topk_res.values > -1e8
         matches = topk.eq(targets.unsqueeze(1))
         hit_batch = matches.any(dim=1)
         rank_batch = torch.where(
@@ -95,10 +107,135 @@ def evaluate_recall_mrr(
         )
         hits.append(hit_batch.cpu())
         ranks.append(rank_batch.cpu())
+        topk_batches.append(topk.cpu())
+        recommended_items.append(topk[valid_rec_mask].cpu())
 
     hit_mask = torch.cat(hits)
     rank_tensor = torch.cat(ranks)
-    return recall_at_k(hit_mask), mrr_at_k(rank_tensor)
+    topk_all = torch.cat(topk_batches, dim=0)
+    rec_flat = torch.cat(recommended_items) if recommended_items else torch.empty(0, dtype=torch.long)
+
+    return {
+        "recall": recall_at_k(hit_mask),
+        "mrr": mrr_at_k(rank_tensor),
+        "ndcg": ndcg_at_k(rank_tensor),
+        "coverage": catalog_coverage(rec_flat, num_items),
+        "topk_indices": topk_all,
+    }
+
+
+@torch.no_grad()
+def evaluate_recall_mrr(
+    model: TwoTowerModel,
+    examples: list[tuple[int, list[int], int]],
+    *,
+    num_items: int,
+    pad_item_index: int,
+    k: int = 10,
+    batch_size: int = 512,
+    device: str,
+    seen_histories: list[list[int]] | None = None,
+) -> tuple[float, float]:
+    res = evaluate_retrieval(
+        model,
+        examples,
+        num_items=num_items,
+        pad_item_index=pad_item_index,
+        k=k,
+        batch_size=batch_size,
+        device=device,
+        seen_histories=seen_histories,
+    )
+    return float(res["recall"]), float(res["mrr"])
+
+
+@torch.no_grad()
+def evaluate_ann_parity(
+    model: TwoTowerModel,
+    ann: hnswlib.Index,
+    examples: list[tuple[int, list[int], int]],
+    *,
+    exact_topk: torch.Tensor,
+    num_items: int,
+    pad_item_index: int,
+    k: int = 10,
+    batch_size: int = 512,
+    device: str,
+    seen_histories: list[list[int]] | None = None,
+    base_ef: int = 50,
+) -> dict[str, float]:
+    if not examples or num_items <= 0:
+        return {
+            "ann_recall": 0.0,
+            "ann_mrr": 0.0,
+            "ann_ndcg": 0.0,
+            "ann_coverage": 0.0,
+            "ann_exact_overlap": 0.0,
+        }
+    if seen_histories is not None and len(seen_histories) != len(examples):
+        raise ValueError(
+            f"seen_histories length ({len(seen_histories)}) must match examples length ({len(examples)})"
+        )
+
+    model.eval()
+    ds = TwoTowerExamplesDataset(examples)
+    dl = DataLoader(
+        ds,
+        batch_size=batch_size,
+        shuffle=False,
+        collate_fn=lambda b: collate_examples(b, pad_item_index=pad_item_index),
+    )
+
+    hits: list[bool] = []
+    ranks: list[int] = []
+    overlaps: list[float] = []
+    ann_recommended: list[int] = []
+
+    offset = 0
+    for user_ids, histories, lengths, targets in dl:
+        bsz = user_ids.shape[0]
+        user_vecs = model.encode_users(
+            user_ids.to(device),
+            histories.to(device),
+            lengths.to(device),
+        ).cpu().numpy().astype(np.float32)
+
+        for i in range(bsz):
+            seen_list = seen_histories[offset + i] if seen_histories is not None else histories[i].tolist()
+            seen_set = {int(it) for it in seen_list if it != pad_item_index and 0 <= int(it) < num_items}
+            ann_indices = query_hnsw_unseen(
+                ann,
+                user_vecs[i],
+                k=k,
+                num_items=num_items,
+                seen=seen_set,
+                base_ef=base_ef,
+            )
+            ann_recommended.extend(ann_indices)
+
+            target_idx = int(targets[i].item())
+            if target_idx in ann_indices:
+                hits.append(True)
+                ranks.append(ann_indices.index(target_idx) + 1)
+            else:
+                hits.append(False)
+                ranks.append(0)
+
+            avail = max(1, min(k, num_items - len(seen_set)))
+            exact_set = set(exact_topk[offset + i].tolist()[:avail])
+            overlaps.append(len(set(ann_indices) & exact_set) / avail)
+        offset += bsz
+
+    hit_mask = torch.tensor(hits, dtype=torch.bool)
+    rank_tensor = torch.tensor(ranks, dtype=torch.long)
+    rec_tensor = torch.tensor(ann_recommended, dtype=torch.long)
+    return {
+        "ann_recall": recall_at_k(hit_mask),
+        "ann_mrr": mrr_at_k(rank_tensor),
+        "ann_ndcg": ndcg_at_k(rank_tensor),
+        "ann_coverage": catalog_coverage(rec_tensor, num_items),
+        "ann_exact_overlap": float(sum(overlaps) / len(overlaps)) if overlaps else 0.0,
+    }
 
 
 def train_two_tower(
@@ -115,6 +252,17 @@ def train_two_tower(
     transformer_heads: int = 4,
     dropout: float = 0.1,
     temperature: float = 0.07,
+    history_pooling: str = "mean",
+    causal_history: bool = False,
+    recency_positional: bool = True,
+    norm_first: bool = True,
+    user_id_dropout: float = 0.1,
+    loss_mode: str = "symmetric",
+    mask_collisions: bool = True,
+    logq_correction: bool = False,
+    hnsw_m: int = 16,
+    hnsw_ef_construction: int = 200,
+    hnsw_ef: int = 50,
     lr: float = 1e-3,
     weight_decay: float = 1e-4,
     seed: int = 42,
@@ -127,6 +275,8 @@ def train_two_tower(
         raise ValueError(f"batch_size must be at least 1, got {batch_size}")
     if k_eval < 1:
         raise ValueError(f"k_eval must be at least 1, got {k_eval}")
+    if hnsw_m < 1 or hnsw_ef_construction < 1 or hnsw_ef < 1:
+        raise ValueError("hnsw_m, hnsw_ef_construction, and hnsw_ef must be positive")
 
     # Validate model hyperparameters upfront before data loading/download side effects.
     TwoTowerConfig(
@@ -139,6 +289,14 @@ def train_two_tower(
         transformer_heads=transformer_heads,
         dropout=dropout,
         temperature=temperature,
+        history_pooling=history_pooling,
+        causal_history=causal_history,
+        recency_positional=recency_positional,
+        norm_first=norm_first,
+        user_id_dropout=user_id_dropout,
+        loss_mode=loss_mode,
+        mask_collisions=mask_collisions,
+        logq_correction=logq_correction,
     )
 
     _set_seed(seed)
@@ -173,6 +331,14 @@ def train_two_tower(
         transformer_heads=transformer_heads,
         dropout=dropout,
         temperature=temperature,
+        history_pooling=history_pooling,
+        causal_history=causal_history,
+        recency_positional=recency_positional,
+        norm_first=norm_first,
+        user_id_dropout=user_id_dropout,
+        loss_mode=loss_mode,
+        mask_collisions=mask_collisions,
+        logq_correction=logq_correction,
     )
 
     model = TwoTowerModel(
@@ -180,6 +346,8 @@ def train_two_tower(
         pad_item_index=data.mappings.pad_item_index,
         item_genre_ids_by_index=data.item_genre_ids_by_index,
     ).to(device)
+    if logq_correction:
+        model.set_item_log_q(compute_item_log_probabilities(data.train_examples, num_items))
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
@@ -215,7 +383,7 @@ def train_two_tower(
             user_vecs = model.encode_users(user_ids, histories, lengths)
             item_vecs = model.encode_items(targets)
 
-            loss = model.in_batch_softmax_loss(user_vecs, item_vecs)
+            loss = model.in_batch_softmax_loss(user_vecs, item_vecs, target_item_ids=targets)
 
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -263,12 +431,11 @@ def train_two_tower(
             )
 
     ckpt = torch.load(artifacts_dir / "model.pt", map_location=device, weights_only=True)
-    model2 = TwoTowerModel(
-        TwoTowerConfig(**ckpt["config"]),
-        pad_item_index=int(ckpt["pad_item_index"]),
+    model2 = TwoTowerModel.from_checkpoint(
+        ckpt,
+        device=device,
         item_genre_ids_by_index=data.item_genre_ids_by_index,
-    ).to(device)
-    model2.load_state_dict(ckpt["model_state_dict"], strict=True)
+    )
     model2.eval()
 
     with torch.no_grad():
@@ -279,12 +446,14 @@ def train_two_tower(
     np.save(artifacts_dir / "item_embeddings.npy", item_vecs)
 
     ann = hnswlib.Index(space="ip", dim=int(item_vecs.shape[1]))
-    ann.init_index(max_elements=int(item_vecs.shape[0]), ef_construction=200, M=16)
+    ann.init_index(max_elements=int(item_vecs.shape[0]), ef_construction=hnsw_ef_construction, M=hnsw_m)
     ann.add_items(item_vecs, ids=np.arange(int(item_vecs.shape[0])))
-    ann.set_ef(50)
+    ann.set_ef(hnsw_ef)
     ann.save_index(str(artifacts_dir / "hnsw_index.bin"))
+    with (artifacts_dir / "hnsw_config.json").open("w") as f:
+        json.dump({"M": hnsw_m, "ef_construction": hnsw_ef_construction, "ef": hnsw_ef}, f)
 
-    test_recall, test_mrr = evaluate_recall_mrr(
+    exact_eval = evaluate_retrieval(
         model2,
         data.test_examples,
         num_items=config.num_items,
@@ -293,10 +462,29 @@ def train_two_tower(
         device=device,
         seen_histories=test_seen,
     )
+    ann_eval = evaluate_ann_parity(
+        model2,
+        ann,
+        data.test_examples,
+        exact_topk=exact_eval["topk_indices"],  # type: ignore[arg-type]
+        num_items=config.num_items,
+        pad_item_index=data.mappings.pad_item_index,
+        k=k_eval,
+        device=device,
+        seen_histories=test_seen,
+        base_ef=hnsw_ef,
+    )
 
     metrics: dict[str, float | int] = {
-        "recall": test_recall,
-        "mrr": test_mrr,
+        "recall": float(exact_eval["recall"]),
+        "mrr": float(exact_eval["mrr"]),
+        "ndcg": float(exact_eval["ndcg"]),
+        "coverage": float(exact_eval["coverage"]),
+        "ann_recall": ann_eval["ann_recall"],
+        "ann_mrr": ann_eval["ann_mrr"],
+        "ann_ndcg": ann_eval["ann_ndcg"],
+        "ann_coverage": ann_eval["ann_coverage"],
+        "ann_exact_overlap": ann_eval["ann_exact_overlap"],
         "k": k_eval,
         "num_users": num_users,
         "num_items": num_items,

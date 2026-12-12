@@ -33,6 +33,7 @@ class DataArtifacts:
     train_examples: list[tuple[int, list[int], int]]
     val_examples: list[tuple[int, list[int], int]]
     test_examples: list[tuple[int, list[int], int]]
+    user_seen_by_index: dict[int, list[int]] | None = None
 
 
 def _download_file(url: str, dest: Path, *, timeout: int = 60) -> None:
@@ -234,12 +235,13 @@ def prepare_data(
     if max_history_len <= 0:
         raise ValueError(f"max_history_len must be positive, got {max_history_len}")
 
-    interactions, items, genre_names = load_raw_movielens(data_dir)
+    raw_interactions, items, genre_names = load_raw_movielens(data_dir)
+    raw_interactions = raw_interactions.copy()
+    raw_interactions["user_id"] = raw_interactions["user_id"].astype(int)
+    raw_interactions["item_id"] = raw_interactions["item_id"].astype(int)
+    raw_interactions["timestamp"] = raw_interactions["timestamp"].astype(int)
 
-    interactions = interactions[interactions["rating"] >= min_rating].copy()
-    interactions["user_id"] = interactions["user_id"].astype(int)
-    interactions["item_id"] = interactions["item_id"].astype(int)
-    interactions["timestamp"] = interactions["timestamp"].astype(int)
+    interactions = raw_interactions[raw_interactions["rating"] >= min_rating].copy()
 
     # Filter eligible users before building mappings so no dead user/item IDs enter embeddings.
     user_counts = interactions["user_id"].value_counts()
@@ -247,6 +249,19 @@ def prepare_data(
     interactions = interactions[interactions["user_id"].isin(eligible_users)].copy()
 
     mappings = build_mappings(interactions)
+
+    # Track all interacted items (including ratings < min_rating) for exclude_seen filtering.
+    all_seen_df = raw_interactions[
+        raw_interactions["user_id"].isin(mappings.user_id_to_index.keys())
+        & raw_interactions["item_id"].isin(mappings.item_id_to_index.keys())
+    ].copy()
+    all_seen_df["user_idx"] = all_seen_df["user_id"].map(mappings.user_id_to_index).astype(int)
+    all_seen_df["item_idx"] = all_seen_df["item_id"].map(mappings.item_id_to_index).astype(int)
+    user_seen_by_index: dict[int, list[int]] = {}
+    for user_idx, df_seen in all_seen_df.sort_values(
+        ["user_idx", "timestamp", "item_idx"], kind="mergesort"
+    ).groupby("user_idx"):
+        user_seen_by_index[int(user_idx)] = list(dict.fromkeys(df_seen["item_idx"].astype(int).tolist()))
 
     interactions["user_idx"] = interactions["user_id"].map(mappings.user_id_to_index)
     interactions["item_idx"] = interactions["item_id"].map(mappings.item_id_to_index)
@@ -320,7 +335,23 @@ def prepare_data(
         train_examples=train_examples,
         val_examples=val_examples,
         test_examples=test_examples,
+        user_seen_by_index=user_seen_by_index,
     )
+
+
+def compute_item_log_probabilities(
+    train_examples: list[tuple[int, list[int], int]],
+    num_items: int,
+) -> torch.Tensor:
+    """Compute Laplace-smoothed log empirical target probabilities log Q(item) for logQ correction."""
+    if num_items <= 0:
+        return torch.empty(0, dtype=torch.float32)
+    counts = torch.ones(num_items, dtype=torch.float64)
+    for _, _, target in train_examples:
+        if 0 <= target < num_items:
+            counts[target] += 1.0
+    probs = counts / counts.sum()
+    return torch.log(probs).to(dtype=torch.float32)
 
 
 class TwoTowerExamplesDataset(Dataset):
@@ -382,6 +413,14 @@ def write_data_artifacts(artifacts_dir: Path, data: DataArtifacts) -> None:
     with (artifacts_dir / "user_histories.json").open("w") as f:
         json.dump({str(k): v for k, v in data.user_histories_by_index.items()}, f)
 
+    seen_map = (
+        data.user_seen_by_index
+        if data.user_seen_by_index is not None
+        else data.user_histories_by_index
+    )
+    with (artifacts_dir / "user_seen_items.json").open("w") as f:
+        json.dump({str(k): v for k, v in seen_map.items()}, f)
+
 
 def read_data_artifacts(artifacts_dir: Path) -> tuple[Mappings, list[str], list[list[int]], list[str], dict[int, list[int]]]:
     artifacts_dir = Path(artifacts_dir)
@@ -415,3 +454,16 @@ def read_data_artifacts(artifacts_dir: Path) -> tuple[Mappings, list[str], list[
     user_histories_by_index = {int(k): [int(x) for x in v] for k, v in uh.items()}
 
     return mappings, item_titles_by_index, item_genre_ids_by_index, genre_names, user_histories_by_index
+
+
+def read_user_seen_items(
+    artifacts_dir: Path,
+    *,
+    fallback: dict[int, list[int]],
+) -> dict[int, list[int]]:
+    seen_path = Path(artifacts_dir) / "user_seen_items.json"
+    if not seen_path.exists():
+        return fallback
+    with seen_path.open("r") as f:
+        raw = json.load(f)
+    return {int(k): [int(x) for x in v] for k, v in raw.items()}

@@ -9,8 +9,11 @@ import torch
 
 from two_tower_recsys.data import (
     collate_examples,
+    compute_item_log_probabilities,
     download_movielens_100k,
     prepare_data,
+    read_user_seen_items,
+    write_data_artifacts,
 )
 
 
@@ -154,3 +157,45 @@ def test_collate_examples_padding() -> None:
     assert torch.equal(lengths, torch.tensor([2, 1]))
     assert torch.equal(targets, torch.tensor([3, 5]))
     assert torch.equal(histories, torch.tensor([[1, 2], [4, 99]]))
+
+
+def test_prepare_data_tracks_negative_ratings_in_user_seen(tmp_path: Path) -> None:
+    ratings = [
+        # User 10 likes 101..104 and dislikes active item 105 (rated 1.0)
+        (10, 101, 5.0, 10),
+        (10, 102, 5.0, 20),
+        (10, 103, 5.0, 30),
+        (10, 104, 5.0, 40),
+        (10, 105, 1.0, 50),
+        # User 20 likes 101, 102, 103, 105 so item 105 is in active catalog
+        (20, 101, 5.0, 15),
+        (20, 102, 5.0, 25),
+        (20, 103, 5.0, 35),
+        (20, 105, 5.0, 45),
+    ]
+    movies = [(i, f"Movie {i}", "Drama") for i in range(101, 106)]
+    _write_csv_dataset(tmp_path, ratings, movies)
+
+    data = prepare_data(tmp_path, min_rating=4.0)
+    u10 = data.mappings.user_id_to_index[10]
+    i105 = data.mappings.item_id_to_index[105]
+
+    assert i105 not in data.user_histories_by_index[u10]
+    assert data.user_seen_by_index is not None
+    assert i105 in data.user_seen_by_index[u10]
+
+    art_dir = tmp_path / "artifacts"
+    write_data_artifacts(art_dir, data)
+    loaded_seen = read_user_seen_items(art_dir, fallback={})
+    assert loaded_seen[u10] == data.user_seen_by_index[u10]
+
+
+def test_compute_item_log_probabilities_smoothed() -> None:
+    examples = [(0, [0], 0), (0, [0], 0), (1, [1], 1)]
+    log_q = compute_item_log_probabilities(examples, num_items=3)
+    assert log_q.shape == (3,)
+    assert torch.isfinite(log_q).all()
+    assert (log_q <= 0.0).all()
+    # Item 0 count=3 > item 1 count=2 > unobserved item 2 count=1
+    assert log_q[0] > log_q[1] > log_q[2]
+    assert compute_item_log_probabilities([], num_items=0).numel() == 0
