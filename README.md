@@ -8,15 +8,15 @@ Minimal, research-oriented implementation of a **two-tower retrieval model** wit
 - **Lightweight content features** via MovieLens genre embeddings on the item side
 - **In-batch softmax / contrastive learning** objective with a learnable temperature
 - **ANN retrieval** via HNSW (`hnswlib`) for fast top-K recommendation
-- **Exact retrieval evaluation** (brute-force dot product over all items) with Recall@K and MRR@K
+- **Retrieval evaluation** (exact brute-force + HNSW parity) with Recall@K, MRR@K, NDCG@K, and catalog coverage
 
 This repository is intentionally small and readable, meant for rapid iteration and ablations.
 
 ## Problem setup
 
 - **Task**: next-item prediction (retrieval) from implicit feedback derived from ratings.
-- **Dataset**: MovieLens 100K by default (auto-downloaded).
-- **Implicit signal**: interactions filtered to `rating >= min_rating` (default `4.0`).
+- **Dataset**: MovieLens 100K by default (auto-downloaded), or MovieLens-style CSVs (`ratings.csv` / `movies.csv`).
+- **Implicit signal**: interactions filtered to `rating >= min_rating` (default `4.0`), keeping users with at least `min_user_interactions` positives (default `4`).
 - **Per-user temporal split** (by timestamp):
   - **Train**: all but last 2 interactions
   - **Validation**: 2nd-to-last item, conditioned on train history
@@ -179,9 +179,10 @@ src/two_tower_recsys/
   cli.py        - command-line entry point (`two-tower`)
   data.py       - dataset download + preprocessing + artifact IO
   model.py      - two-tower architecture + in-batch softmax loss
-  train.py      - training loop + exact retrieval evaluation
-  retrieval.py  - artifact loading + top-K recommendation
+  train.py      - training loop, HNSW index build, exact & ANN evaluation
+  retrieval.py  - artifact loading + top-K / cold-start recommendation
   metrics.py    - Recall@K, MRR@K, NDCG@K, and catalog coverage
+tests/          - unit and CLI integration test suite
 ```
 
 ## Notes for researchers / extensions
@@ -190,7 +191,7 @@ src/two_tower_recsys/
 - **Negatives**: in-batch collision masking + optional logQ bias correction (`--logq-correction`); add sampled or hard negatives for larger catalogs.
 - **User encoder**: switch between `mean`, `last`, and `attn` pooling, causal masking (`--causal-history`), or swap in a GRU.
 - **Item features**: add text (titles) via a language model encoder; add multimodal features.
-- **Evaluation protocol**: add multiple held-out items per user, popularity/coverage metrics, calibration, etc.
+- **Evaluation protocol**: add multiple held-out items per user, item-popularity bias metrics, calibration, etc.
 
 ## References
 
